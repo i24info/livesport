@@ -1,0 +1,18 @@
+# Local private configuration & secrets
+config.php
+.env
+*.local.php
+
+# Runtime data, CSV outputs, archives, locks and logs
+data/
+storage/
+*.log
+.run.lock
+.last_run
+status.json
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
