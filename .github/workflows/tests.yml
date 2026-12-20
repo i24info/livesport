@@ -1,0 +1,20 @@
+name: CSV offline tests
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Check syntax and CSV fixtures
+        run: |
+          find src bin tests -name '*.php' -type f -print0 | xargs -0 -n1 php -l
+          php tests/run.php
+          php tests/coverage.php

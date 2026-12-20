@@ -116,7 +116,7 @@ final class Scraper
                 'max_details' => $maxDetails,
             ]);
 
-            $detailsFetchedThisRun = 0;
+            $detailsFetchedThisRun = 0; $detailAttemptsThisRun = 0;
             $sportsReport = [];
             $errors = [];
             $sourcesUsed = [];
@@ -174,30 +174,39 @@ final class Scraper
                 }
 
                 // Enrich newly discovered matches (or ones without details yet) with dc_1 + df_st_1 + df_sui_1
-                $detailsFetchedSport = 0;
+                $detailsFetchedSport = 0; $detailAttemptsSport = 0;
                 if ($fetchDetails && !$budgetExhausted) {
                     // Prioritize newest matches first
                     $idsToEnrich = [];
                     foreach ($incomingById as $id => $row) {
                         $prev = $existingActive[$id] ?? null;
                         if ($prev !== null && ($prev['details_fetched'] ?? '0') === '1') {
-                            continue; // Already enriched in a previous run
+                            $needs = $slug==='football' && ($row['status']??'')==='finished' && !FeedParser::hasFootballCorners($prev)
+                                || $slug==='basketball' && in_array($row['status']??'',['finished','after_ot'],true) && !FeedParser::completeBasketballQuarters($prev);
+                            $unavailable=in_array($row['status']??'',['finished','after_ot','after_penalties'],true)
+                                && (!FeedParser::hasStructuredStats($prev)||!FeedParser::hasStructuredStats($prev,true)||!FeedParser::completePeriodBreakdown($prev));
+                            if (!$needs&&!$unavailable) continue;
                         }
                         $idsToEnrich[] = $id;
                     }
-                    usort($idsToEnrich, static function (string $a, string $b) use ($incomingById): int {
+                    usort($idsToEnrich, static function (string $a, string $b) use ($incomingById, $existingActive): int {
+                        $retry = (int)(($existingActive[$a]["details_fetched"]??"0")==="1") <=> (int)(($existingActive[$b]["details_fetched"]??"0")==="1");
+                        if ($retry !== 0) return $retry;
                         return strcmp((string)($incomingById[$b]['start_utc'] ?? ''), (string)($incomingById[$a]['start_utc'] ?? ''));
                     });
 
-                    $sportCap = $maxDetails > 0 ? max(1, (int)ceil(max(0, $maxDetails - $detailsFetchedThisRun) / max(1, $remainingSports))) : 0;
+                    $sportCap = $maxDetails > 0 ? max(1, (int)ceil(max(0, $maxDetails - $detailAttemptsThisRun) / max(1, $remainingSports))) : 0;
                     foreach ($idsToEnrich as $id) {
-                        if ($detailsFetchedSport >= $sportCap) {
+                        if ($detailAttemptsSport >= $sportCap) {
                             break;
                         }
-                        if ($detailsFetchedThisRun >= $maxDetails || (microtime(true) - $startedAt) >= ($maxRuntime - 10)) {
+                        if ($detailAttemptsThisRun >= $maxDetails || (microtime(true) - $startedAt) >= ($maxRuntime - 10)) {
                             $budgetExhausted = true;
                             break;
                         }
+                        // A failed/empty detail response still uses part of the existing request budget.
+                        $detailAttemptsSport++;
+                        $detailAttemptsThisRun++;
                         $enriched = $this->enrichMatch($incomingById[$id]);
                         $incomingById[$id] = $enriched;
                         if (($enriched['details_fetched'] ?? '0') === '1') {
@@ -247,6 +256,8 @@ final class Scraper
                     'archived' => $mergeStats['archived_count'],
                     'with_stats' => $mergeStats['with_stats_count'],
                     'details_fetched_run' => $detailsFetchedSport,
+                    'detail_attempts_run' => $detailAttemptsSport,
+                    'market_coverage' => $mergeStats['market_coverage'] ?? [],
                     'bytes' => $csvBytes,
                     'updated_utc' => gmdate('Y-m-d H:i:s', $csvMtime),
                     'updated_kyiv' => (new DateTimeImmutable('@' . $csvMtime))->setTimezone($kyivTz)->format('Y-m-d H:i:s'),
@@ -372,7 +383,7 @@ final class Scraper
         if ($suiRes['ok'] && $suiRes['body'] !== '') {
             $sui = FeedParser::parseSummaryFeed($suiRes['body']);
             if ($sui['score_periods'] !== '') {
-                $row['score_periods'] = $sui['score_periods'];
+                $row['score_periods']=FeedParser::preferPeriodBreakdown($row,$sui['score_periods']);
             }
             if ($sui['venue'] !== '') {
                 $row['venue'] = $sui['venue'];

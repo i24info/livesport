@@ -407,6 +407,120 @@ final class FeedParser
     }
 
     /** @param array<string, string> $rec */
+    /** Validate the exact regulation periods; do not infer quarters from the final. */
+    public static function completeBasketballQuarters(array $row): bool
+    {
+        $quarters=[];
+        foreach (explode(';',(string)($row['score_periods']??'')) as $part) {
+            if (!preg_match('/^(?:Q([1-4])|([1-4])(?:st|nd|rd|th) Quarter):([0-9]{1,3})-([0-9]{1,3})$/iD',trim($part),$m)) continue;
+            $q=(int)($m[1]!==''?$m[1]:$m[2]);$p=[(int)$m[3],(int)$m[4]];
+            if (isset($quarters[$q])&&$quarters[$q]!==$p) return false;
+            $quarters[$q]=$p;
+        }
+        if (count($quarters)!==4) return false;
+        $reg=[];
+        foreach (['home','away'] as $side) {
+            $v=(string)($row['reg_'.$side.'_score']??'');
+            if ($v===''&&($row['status']??'')==='finished') $v=(string)($row[$side.'_score']??'');
+            if (!ctype_digit($v)) return false;
+            $reg[]=(int)$v;
+        }
+        return [array_sum(array_column($quarters,0)),array_sum(array_column($quarters,1))]===$reg;
+    }
+
+    /** Metadata alone does not mean the provider supplied a match statistic. */
+    public static function hasStructuredStats(array $row, bool $periodOnly = false): bool
+    {
+        $s=json_decode((string)($row['stats_json']??''),true);
+        if (!is_array($s)) return false;
+        foreach ($s as $period=>$stats) {
+            if ($period==='_meta'||($periodOnly&&in_array(strtolower(trim((string)$period)),['match','all','full match','full time'],true))||!is_array($stats)) continue;
+            foreach ($stats as $pair) if (self::completeStatPair($pair)) return true;
+        }
+        return false;
+    }
+
+    public static function completeStatPair(mixed $p): bool
+    {
+        if (!is_array($p)||!array_is_list($p)||count($p)!==2) return false;
+        foreach ($p as $value) {
+            if (!is_scalar($value)||in_array(strtolower(trim((string)$value)),['','-','–','—','n/a','null'],true)) return false;
+        }
+        return true;
+    }
+
+    public static function hasFootballCorners(array $row): bool
+    {
+        $s=json_decode((string)($row['stats_json']??''),true);
+        $p=$s['Match']['Corner kicks']??null;
+        return is_array($p)&&array_is_list($p)&&count($p)===2
+            && preg_match('/^\d{1,2}$/D',(string)$p[0])===1&&preg_match('/^\d{1,2}$/D',(string)$p[1])===1
+            && (int)$p[0]+(int)$p[1]<=40;
+    }
+
+    /** Keep period numbering fixed and replace partial splits only with better evidence. */
+    public static function preferPeriodBreakdown(array $row, string $proposal): string
+    {
+        $current=trim((string)($row['score_periods']??''));
+        if (trim($proposal)==='') return $current;
+        $candidate=array_replace($row,['score_periods'=>$proposal]);
+        if (self::completePeriodBreakdown($row)) return $current;
+        if (self::completePeriodBreakdown($candidate)) return $proposal;
+        $oldPairs=self::regulationPeriodPairs($row);
+        $newPairs=self::regulationPeriodPairs($candidate);
+        if ($current==='') return $proposal;
+        if (count($newPairs)<=count($oldPairs)) return $current;
+        foreach ($oldPairs as $index=>$score)
+            if (($newPairs[$index]??null)!==$score) return $current;
+        return $proposal;
+    }
+
+    public static function completePeriodBreakdown(array $row): bool
+    {
+        $sport=$row['sport']??'';
+        if ($sport==='basketball') return self::completeBasketballQuarters($row);
+        $p=self::regulationPeriodPairs($row);
+        $target=[];
+        foreach (['home','away'] as $side) {
+            $v=(string)($row['reg_'.$side.'_score']??'');
+            if ($v===''&&($row['status']??'')==='finished') $v=(string)($row[$side.'_score']??'');
+            if (!ctype_digit($v)) return false;
+            $target[]=(int)$v;
+        }
+        if (in_array($sport,['tennis','volleyball'],true)) {
+            $len=array_sum($target);
+            if ($len<1||$len>5||array_keys($p)!==range(1,$len)) return false;
+            $wins=[0,0];
+            foreach ($p as [$h,$a]) {
+                if ($h===$a) return false;
+                ++$wins[$h>$a?0:1];
+            }
+            return $wins===$target;
+        }
+        $expected=match ($sport) {'football','handball'=>2,'ice_hockey'=>3,default=>0};
+        return $expected>0&&array_keys($p)===range(1,$expected)
+            && [array_sum(array_column($p,0)),array_sum(array_column($p,1))]===$target;
+    }
+
+    private static function regulationPeriodPairs(array $row): array
+    {
+        $kind=match($row['sport']??'') {'football','handball'=>['H','Half',2],
+            'ice_hockey'=>['P','Period',3], 'basketball'=>['Q','Quarter',4],
+            'tennis','volleyball'=>['S','Set',5], default=>null};
+        if ($kind===null) return [];
+        [$prefix,$word,$max]=$kind;
+        $re='/^(?:'.$prefix.'([1-5])|([1-5])(?:st|nd|rd|th) '.$word.'|'.$word.' ([1-5])):(\d{1,3})-(\d{1,3})$/iD';
+        $pairs=[];
+        foreach (explode(';',(string)($row['score_periods']??'')) as $part) {
+            if (!preg_match($re,trim($part),$m)) continue;
+            $index=(int)($m[1]?:($m[2]?:$m[3]));$pair=[(int)$m[4],(int)$m[5]];
+            if ($index>$max||isset($pairs[$index])&&$pairs[$index]!==$pair) return [];
+            $pairs[$index]=$pair;
+        }
+        ksort($pairs);
+        return $pairs;
+    }
+
     private static function extractListPeriods(array $rec, string $sportSlug): string
     {
         $pairs = [
@@ -425,7 +539,8 @@ final class FeedParser
         };
         $out = [];
         $idx = 1;
-        foreach ($pairs as [$hk, $ak]) {
+        foreach ($pairs as $slot => [$hk, $ak]) {
+            if ($sportSlug === 'basketball') $idx = $slot + 1;
             if (isset($rec[$hk], $rec[$ak]) && $rec[$hk] !== '' && $rec[$ak] !== '') {
                 $label = ($sportSlug === 'basketball' && $idx === 5) ? 'OT' : ($prefix . $idx);
                 $out[] = $label . ':' . trim($rec[$hk]) . '-' . trim($rec[$ak]);
