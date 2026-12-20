@@ -174,8 +174,9 @@ final class CsvStore
             } else {
                 // Preserve already-fetched details if incoming row didn't re-fetch them
                 $prev = $merged[$id];
+                $incomingHasDetails = ($row['details_fetched'] ?? '0') === '1';
                 $row = self::preserveMarketFields($row,$prev);
-                if (self::sameSnapshot($row,$prev) && ($prev['details_fetched'] ?? '0') === '1' && ($row['details_fetched'] ?? '0') !== '1') {
+                if (self::sameSnapshot($row,$prev) && ($prev['details_fetched'] ?? '0') === '1' && !$incomingHasDetails) {
                     $row['details_fetched'] = '1';
                     if (($row['stats_json'] ?? '{}') === '{}' && ($prev['stats_json'] ?? '{}') !== '{}') {
                         $row['stats_json'] = $prev['stats_json'];
