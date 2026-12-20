@@ -174,7 +174,8 @@ final class CsvStore
             } else {
                 // Preserve already-fetched details if incoming row didn't re-fetch them
                 $prev = $merged[$id];
-                if (($prev['details_fetched'] ?? '0') === '1' && ($row['details_fetched'] ?? '0') !== '1') {
+                $row = self::preserveMarketFields($row,$prev);
+                if (self::sameSnapshot($row,$prev) && ($prev['details_fetched'] ?? '0') === '1' && ($row['details_fetched'] ?? '0') !== '1') {
                     $row['details_fetched'] = '1';
                     if (($row['stats_json'] ?? '{}') === '{}' && ($prev['stats_json'] ?? '{}') !== '{}') {
                         $row['stats_json'] = $prev['stats_json'];
@@ -220,6 +221,8 @@ final class CsvStore
             foreach ($expiredRows as $id => $row) {
                 if (!isset($existingArch[$id]) || (($existingArch[$id]['details_fetched'] ?? '0') !== '1' && ($row['details_fetched'] ?? '0') === '1')) {
                     $existingArch[$id] = $row;
+                } else {
+                    $existingArch[$id] = self::preserveMarketFields($existingArch[$id],$row);
                 }
                 $archivedCount++;
             }
@@ -231,7 +234,16 @@ final class CsvStore
         $this->writeAtomic($this->activePath($sportSlug), $active);
 
         $withStats = 0;
+        $coverage=['finished'=>0,'with_stats'=>0,'with_period_stats'=>0,'with_period_scores'=>0,'corners'=>0,'quarters'=>0];
         foreach ($active as $row) {
+            if (in_array($row['status']??'',['finished','after_ot','after_penalties'],true)) {
+                $coverage['finished']++;
+                if (FeedParser::hasStructuredStats($row)) $coverage['with_stats']++;
+                if (FeedParser::hasStructuredStats($row,true)) $coverage['with_period_stats']++;
+                if (FeedParser::completePeriodBreakdown($row)) $coverage['with_period_scores']++;
+                if ($sportSlug==='football'&&FeedParser::hasFootballCorners($row)) $coverage['corners']++;
+                if ($sportSlug==='basketball'&&FeedParser::completeBasketballQuarters($row)) $coverage['quarters']++;
+            }
             $sj = trim((string)($row['stats_json'] ?? ''));
             if ($sj !== '' && $sj !== '{}' && $sj !== '[]') {
                 $withStats++;
@@ -244,11 +256,60 @@ final class CsvStore
             'updated_count' => $updated,
             'archived_count' => $archivedCount,
             'with_stats_count' => $withStats,
+            'market_coverage' => $coverage,
             'archive_files_touched' => $archiveFilesTouched,
         ];
     }
 
     /** @param array<string, string> $row */
+    /** Preserve only compatible market fields for the same final and ordered fixture. */
+    private static function preserveMarketFields(array $row, array $prev): array
+    {
+        if (!self::sameSnapshot($row,$prev)) return $row;
+        $row['score_periods']=FeedParser::preferPeriodBreakdown($row,(string)($prev['score_periods']??''));
+        if (($row['sport']??'')==='football' && !FeedParser::hasFootballCorners($row) && FeedParser::hasFootballCorners($prev)) {
+            $old=json_decode((string)$prev['stats_json'],true);
+            $cur=json_decode((string)($row['stats_json']??''),true);
+            if (!is_array($cur)) $cur=[];
+            if (!is_array($cur['Match']??null)) $cur['Match']=[];
+            $cur['Match']['Corner kicks']=$old['Match']['Corner kicks'];
+            $row['stats_json']=json_encode($cur,JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES);
+            if (($prev['details_fetched']??'0')==='1') $row['details_fetched']='1';
+        }
+        if (in_array($row['status']??'',['finished','after_ot','after_penalties'],true)) {
+            $earlier=json_decode((string)($prev['stats_json']??''),true);
+            $current=json_decode((string)($row['stats_json']??''),true);
+            if (!is_array($current)) $current=[];
+            $changed=false;
+            foreach (is_array($earlier)?$earlier:[] as $period=>$stats) {
+                if ($period==='_meta'||!is_array($stats)) continue;
+                foreach ($stats as $name=>$pair) {
+                    if (!FeedParser::completeStatPair($pair)) continue;
+                    $known=is_array($current[$period]??null)?($current[$period][$name]??null):null;
+                    if (FeedParser::completeStatPair($known)) continue;
+                    if (!is_array($current[$period]??null)) $current[$period]=[];
+                    $current[$period][$name]=$pair;$changed=true;
+                }
+            }
+            if ($changed) {
+                $row['stats_json']=json_encode($current,JSON_UNESCAPED_UNICODE|JSON_UNESCAPED_SLASHES);
+                if (($prev['details_fetched']??'0')==='1') $row['details_fetched']='1';
+            }
+        }
+        return $row;
+    }
+
+    private static function sameSnapshot(array $row, array $prev): bool
+    {
+        foreach (['match_id','sport','start_utc','home_team','away_team','status','home_score','away_score'] as $key) {
+            $value=$row[$key]??null;
+            if (!is_scalar($value)||trim((string)$value)===''||$value!==($prev[$key]??null)) return false;
+        }
+        foreach (['reg_home_score','reg_away_score'] as $key)
+            if (($row[$key]??null)!==($prev[$key]??null)) return false;
+        return true;
+    }
+
     public static function rowTimestamp(array $row): int
     {
         $finish = trim((string)($row['finish_utc'] ?? ''));
